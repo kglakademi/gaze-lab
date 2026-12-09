@@ -70,6 +70,24 @@
   .aoi-row input[type=text] { display: inline-block; width: 12em; margin: 0; }
   .swatch { width: 16px; height: 16px; border-radius: 3px; flex: none; }
   .warn { color: var(--bad); }
+  .aoi-row.sel { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .aoi-row label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 400; }
+  .aoi-time { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  .timebar { display: flex; align-items: center; gap: 10px; margin: 4px 0 10px; }
+  .timebar input[type=range] { flex: 1; }
+  .tl { position: relative; flex: 1 1 100%; height: 28px; cursor: pointer; touch-action: none; }
+  .tl-track { position: absolute; left: 0; right: 0; top: 12px; height: 4px; border-radius: 2px; background: var(--line); }
+  .tl-fill { position: absolute; top: 10px; height: 8px; border-radius: 4px; opacity: 0.8; }
+  .tl-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--ink); pointer-events: none; }
+  .tl .tl-handle {
+    position: absolute; top: 4px; width: 14px; height: 20px; margin-left: -7px; padding: 0;
+    border-radius: 3px; border: 2px solid var(--ink); background: var(--bg); cursor: ew-resize;
+  }
+  .tl .tl-key {
+    position: absolute; top: 8px; width: 11px; height: 11px; margin-left: -5.5px; padding: 0;
+    transform: rotate(45deg); border-radius: 1px; border: 1px solid var(--ink); background: #ffffff; cursor: pointer;
+  }
+  .tl .tl-key.on { background: var(--accent); }
   ol.steps { padding-left: 1.4em; margin: 0 0 16px; max-width: 62ch; }
   ol.steps li { margin: 0 0 12px; }
   ol.steps li > strong:first-child { display: block; }
@@ -252,19 +270,21 @@
         </div>
         <p id="aoiStatus" class="muted" role="status"></p>
         <div id="aoiPanel" hidden>
-          <p>Choose a stimulus and drag on the image to draw a rectangle, then give it a name. Where rectangles overlap, the one drawn later counts. Fixations outside every area are labelled none. Export AOI file saves all areas as <code>aois.csv</code>, which the R script and Import AOI file both read.</p>
+          <p>Choose a stimulus and drag on the image to draw a rectangle, then give it a name. Drag inside an area to move it, or drag one of its corners to resize it. Hold Shift to draw a new area on top of an existing one. Where rectangles overlap, the one drawn later counts. Fixations outside every area are labelled none. Export AOI file saves all areas as <code>aois.csv</code>, which the R script and Import AOI file both read.</p>
+          <p id="aoiVideoHelp" hidden>For a video, move through it with the slider under the picture. Each area has a bar under its name. Drag the two ends of the bar to set when the area is active. Outside that time it is drawn faintly and counts for nothing. To let an area follow something that moves, tick Moves with the video, go to another moment and drag the area to where the object is then. Every such change adds a keyframe, shown as a diamond on the bar, and the area glides in a straight line from one keyframe to the next. A few keyframes at the turning points are usually enough. Press Play to check that the area stays on the object.</p>
           <div class="row">
             <select id="aoiStim" aria-label="Stimulus"></select>
             <button id="bgReplace" class="secondary small" type="button">Replace background</button>
             <button id="bgReset" class="secondary small" type="button" hidden>Use the original</button>
             <input id="bgFile" type="file" accept="image/*" hidden>
-            <span id="aoiFrameBox" class="inline" hidden>
-              <input id="aoiFrame" type="number" min="0" step="any" aria-label="Video frame in seconds">
-              <button id="aoiShowFrame" class="secondary small" type="button">Show video frame at this second</button>
-            </span>
           </div>
           <p id="bgNote" class="muted" hidden></p>
           <canvas id="aoiCanvas" width="16" height="9"></canvas>
+          <div id="aoiTimeBox" class="timebar" hidden>
+            <button id="aoiPlay" class="secondary small" type="button">Play</button>
+            <input id="aoiTime" type="range" min="0" max="1" step="0.01" value="0" aria-label="Video time in seconds">
+            <span id="aoiTimeLabel" class="muted"></span>
+          </div>
           <div id="aoiList"></div>
           <div class="row">
             <button id="aoiClear" class="secondary small" type="button">Remove all areas on this stimulus</button>
@@ -328,7 +348,9 @@
   const MERGE_GAP_MS = 300;
   const SMOOTH_HALF_MS = 100;
   const OUTSIDE_MS = 60;
-  const VERSION = '2026-11-30 a';
+  const VERSION = '2026-12-09 a';
+  // Two keyframes closer than this, in seconds, count as the same moment
+  const KEY_TOL = 0.04;
 
   // Instruction screens shown in the middle of the screen before each procedure
   const CAL_TEXT =
@@ -359,7 +381,8 @@
                     'duration_ms','media_start_s','x_stim','y_stim','n_samples'];
   const AOI_COLS = ['participant','run','stimulus','aoi','fixation_count','dwell_ms','dwell_share',
                     'time_to_first_fixation_ms','visits'];
-  const AOI_FILE_COLS = ['stimulus','aoi','x','y','width','height','stim_w','stim_h','from_s','to_s'];
+  // A moving area has one row per keyframe with the same name, and keyframe_s gives the video time of the row
+  const AOI_FILE_COLS = ['stimulus','aoi','x','y','width','height','stim_w','stim_h','from_s','to_s','keyframe_s'];
   const AOI_COLOURS = ['#e6194b','#3cb44b','#4363d8','#f58231','#911eb4','#0fa3b1','#f032e6','#808000'];
 
   let latest = null, collecting = null, current = null, skipNow = null;
@@ -373,9 +396,12 @@
   let sessionFiles = [];
   // Analysis page state
   const aState = { samples: [], raw: [], media: new Map(), prefix: 'pooled_' };
-  const aois = new Map();   // stimulus file name -> [{ name, x, y, w, h, from, to }] in stimulus pixels
+  // stimulus file name -> [{ name, x, y, w, h, from, to, keys }] in stimulus pixels.
+  // keys is null for a fixed area, or a time-sorted list of { t, x, y, w, h } for an area that moves with the video.
+  const aois = new Map();
   const bgOverride = new Map();   // stimulus file name -> replacement background image file
-  const ed = { mode: 'analysis', stimuli: new Map(), media: new Map(), stim: null, bg: null, drag: null, k: 1 };
+  const ed = { mode: 'analysis', stimuli: new Map(), media: new Map(), stim: null, bg: null, drag: null, k: 1,
+               t: 0, dur: 0, sel: -1, playing: false, vid: null, vidUrl: null, rows: [] };
   let anReturn = 'setup';
 
   const sections = ['setup', 'camera', 'intro', 'stage', 'result', 'show', 'done', 'analyse'];
@@ -1158,7 +1184,8 @@
   // grows while it lasts. The line to the next fixation is drawn as the eye moves there.
   // Earlier fixations stay visible in a dimmed form, for the whole video or for trailSec seconds.
   // The video is recorded in real time.
-  async function recordScanpathVideo(staticBg, videoFile, type, W, H, fx, lo, hi, trailSec) {
+  // On videos the areas of interest are drawn where they are at each moment, so moving areas can be checked.
+  async function recordScanpathVideo(staticBg, videoFile, type, W, H, fx, lo, hi, trailSec, aoiList = []) {
     const mime = pickMime();
     const cs = Math.min(1, MAX_VIDEO_WIDTH / W);
     const cw = Math.max(2, Math.round(W * cs / 2) * 2), ch = Math.max(2, Math.round(H * cs / 2) * 2);
@@ -1203,6 +1230,12 @@
       if (video) ctx.drawImage(video, 0, 0, cw, ch);
       else if (staticBg) ctx.drawImage(staticBg, 0, 0, cw, ch);
       else { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, cw, ch); }
+      if (type === 'video' && aoiList.length) {
+        const au = Math.max(cw, ch) / 300;
+        aoiList.forEach((a, i) => {
+          if (inWindow(a, { mt: T }, type)) drawAoi(ctx, rectAt(a, T), i, cs, au, a.name);
+        });
+      }
       ctx.save();
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
       // Lines. Each one is drawn during the eye movement and arrives when the next fixation begins.
@@ -1275,10 +1308,28 @@
   function inWindow(a, f, type) {
     return type !== 'video' || ((a.from === null || f.mt >= a.from) && (a.to === null || f.mt <= a.to));
   }
+  // Rectangle of an area at video time t. A moving area holds its first keyframe before it,
+  // its last keyframe after it, and moves in a straight line between neighbouring keyframes.
+  function rectAt(a, t) {
+    const ks = a.keys;
+    if (!ks || !ks.length || !Number.isFinite(t)) return { x: a.x, y: a.y, w: a.w, h: a.h };
+    if (t <= ks[0].t) return ks[0];
+    const last = ks[ks.length - 1];
+    if (t >= last.t) return last;
+    let i = 1;
+    while (ks[i].t < t) i++;
+    const p = ks[i - 1], q = ks[i], f = (t - p.t) / (q.t - p.t);
+    return { x: p.x + f * (q.x - p.x), y: p.y + f * (q.y - p.y), w: p.w + f * (q.w - p.w), h: p.h + f * (q.h - p.h) };
+  }
+  // A sample is tested at its own time. A fixation is tested against the active window at its start,
+  // and against the position of a moving area at its midpoint.
   function aoiIndex(f, list, type) {
+    const tr = type === 'video' ? f.mt + (f.dur > 0 ? f.dur / 2000 : 0) : 0;
     for (let i = list.length - 1; i >= 0; i--) {
       const a = list[i];
-      if (inWindow(a, f, type) && f.x >= a.x && f.x <= a.x + a.w && f.y >= a.y && f.y <= a.y + a.h) return i;
+      if (!inWindow(a, f, type)) continue;
+      const r = type === 'video' ? rectAt(a, tr) : a;
+      if (f.x >= r.x && f.x <= r.x + r.w && f.y >= r.y && f.y <= r.y + r.h) return i;
     }
     return -1;
   }
@@ -1298,7 +1349,9 @@
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.fillText(label, a.x * k + fh * 0.4, a.y * k + fh * 0.75);
   }
-  function renderAoiImage(bg, aw, ah, k, list, pool, type) {
+  // Moving areas are drawn where they are at time T, the time of the background frame,
+  // with a dashed line through the centres of their keyframes.
+  function renderAoiImage(bg, aw, ah, k, list, pool, type, T) {
     const { c, ctx } = baseCanvas(bg, aw, ah);
     const unit = Math.max(aw, ah) / 300;
     list.forEach((a, i) => {
@@ -1306,7 +1359,22 @@
       if (type === 'video' && (a.from !== null || a.to !== null)) {
         label += '  (' + (a.from === null ? 0 : a.from) + ' to ' + (a.to === null ? 'end' : a.to) + ' s)';
       }
-      drawAoi(ctx, a, i, k, unit, label);
+      const moving = type === 'video' && a.keys && a.keys.length > 1;
+      if (moving) {
+        label += '  moving, shown at ' + T.toFixed(1) + ' s';
+        ctx.save();
+        ctx.strokeStyle = AOI_COLOURS[i % AOI_COLOURS.length];
+        ctx.lineWidth = Math.max(2, unit);
+        ctx.setLineDash([unit * 4, unit * 3]);
+        ctx.beginPath();
+        a.keys.forEach((q, j) => {
+          const x = (q.x + q.w / 2) * k, y = (q.y + q.h / 2) * k;
+          if (j) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+      drawAoi(ctx, moving ? rectAt(a, T) : a, i, k, unit, label);
     });
     return c;
   }
@@ -1391,7 +1459,7 @@
           }
           try {
             const videoFile = type === 'video' && file && !usedOverride ? file : null;
-            const v = await recordScanpathVideo(bg, videoFile, type, W, H, fx, lo, hi, opt.trailSec);
+            const v = await recordScanpathVideo(bg, videoFile, type, W, H, fx, lo, hi, opt.trailSec, list);
             if (v) outs.push({ name: safe(p) + '_' + stem(stim) + '_scanpath_video.' + v.ext, blob: v.blob });
             else { videoProblem = true; notes.push('This browser cannot record video, so no scanpath videos were made.'); }
           } catch (e) {
@@ -1400,7 +1468,7 @@
         }
       }
       if (list.length) {
-        const im = renderAoiImage(bg, aw, ah, k, list, pool, type);
+        const im = renderAoiImage(bg, aw, ah, k, list, pool, type, frameT);
         outs.push({ name: prefix + stem(stim) + '_aois.png', blob: await toBlob(im) });
       }
     }
@@ -1421,7 +1489,7 @@
     const b = $('aoiToggle');
     b.textContent = open ? 'Hide image' : 'Define AOIs';
     b.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open) drawEditor();
+    if (open) drawEditor(); else stopPlay();
   }
 
   function setEditor(mode, stimuli, media) {
@@ -1543,25 +1611,122 @@
     if (!st) return;
     ed.stim = st;
     ed.drag = null;
+    ed.sel = -1;
     if (!aois.has(name)) aois.set(name, []);
-    if (st.type === 'video') $('aoiFrame').value = ((st.lo + st.hi) / 2).toFixed(1);
     updateBgControls();
-    renderAoiList();
-    await loadEditorBackground(st.type === 'video' ? parseFloat($('aoiFrame').value) : 0);
+    await loadEditorBackground(st.type === 'video' ? (st.lo + st.hi) / 2 : 0);
+  }
+
+  // One hidden video element serves the editor, so moving through a video only seeks
+  function editorVideo() {
+    if (!ed.vid) {
+      const v = document.createElement('video');
+      v.muted = true; v.playsInline = true; v.preload = 'auto';
+      v.addEventListener('seeked', () => { if (ed.bg === v && !ed.playing) drawEditor(); });
+      ed.vid = v;
+    }
+    return ed.vid;
+  }
+
+  async function loadEditorVideo(file, t) {
+    const v = editorVideo();
+    if (ed.vidUrl) URL.revokeObjectURL(ed.vidUrl);
+    ed.vidUrl = URL.createObjectURL(file);
+    const loaded = once(v, 'loadeddata');
+    v.src = ed.vidUrl;
+    await withTimeout(loaded, 15000);
+    const seeked = once(v, 'seeked');
+    v.currentTime = Math.max(0.001, Math.min(t, (v.duration || t) - 0.05));
+    await withTimeout(seeked, 15000);
+    return v;
   }
 
   async function loadEditorBackground(t) {
     const st = ed.stim;
+    stopPlay();
     const c = $('aoiCanvas');
     ed.k = Math.min(1, MAX_PLOT_WIDTH / st.W);
     c.width = Math.max(1, Math.round(st.W * ed.k));
     c.height = Math.max(1, Math.round(st.H * ed.k));
     ed.bg = null;
+    // Before the video is read, its length is taken from the stimulus information or the gaze samples
+    ed.dur = st.type === 'video' && Number.isFinite(st.hi) ? Math.max(0, st.hi) : 0;
+    ed.t = st.type === 'video' ? Math.max(0, Math.min(ed.dur, Number.isFinite(t) ? t : 0)) : 0;
+    updateTimeControls();
+    renderAoiList();
     drawEditor();
     const ov = ed.mode === 'analysis' ? bgOverride.get(st.name) : null;
     let bg = ov ? await loadBackground(ov, 'image', 0) : null;
-    if (!bg) bg = await loadBackground(ed.media.get(st.name), st.type, Number.isFinite(t) ? t : 0);
-    if (ed.stim === st) { ed.bg = bg; drawEditor(); }
+    if (ed.stim !== st) return;
+    const file = ed.media.get(st.name);
+    if (st.type === 'video') {
+      if (file) {
+        try {
+          const v = await loadEditorVideo(file, ed.t);
+          if (ed.stim !== st) return;
+          if (Number.isFinite(v.duration) && v.duration > 0) ed.dur = v.duration;
+          if (!bg) bg = v;
+        } catch (e) { /* grey background */ }
+      }
+    } else if (!bg) {
+      bg = await loadBackground(file, 'image', 0);
+    }
+    if (ed.stim !== st) return;
+    ed.bg = bg;
+    ed.t = Math.min(ed.t, ed.dur);
+    updateTimeControls();
+    renderAoiList();
+    drawEditor();
+  }
+
+  /* Time controls for video stimuli */
+
+  const pctOf = t => (ed.dur > 0 ? Math.max(0, Math.min(1, t / ed.dur)) * 100 : 0);
+  const keyAt = (a, t) => (a.keys ? a.keys.find(q => Math.abs(q.t - t) <= KEY_TOL) : null);
+
+  function updateTimeControls() {
+    const st = ed.stim;
+    const isVid = !!st && st.type === 'video';
+    $('aoiTimeBox').hidden = !isVid || !(ed.dur > 0);
+    if (!isVid) return;
+    const r = $('aoiTime');
+    r.max = String(ed.dur);
+    r.value = String(ed.t);
+    $('aoiTimeLabel').textContent = ed.t.toFixed(2) + ' of ' + ed.dur.toFixed(2) + ' s';
+  }
+
+  // Moves the editor to time t. seek false is used while the video plays by itself.
+  function setTime(t, seek = true) {
+    ed.t = Math.max(0, Math.min(ed.dur || 0, t));
+    if (seek && ed.vid && ed.bg === ed.vid) ed.vid.currentTime = Math.max(0.001, Math.min(ed.t, ed.dur - 0.05));
+    updateTimeControls();
+    updateTimelines();
+    drawEditor();
+  }
+
+  function startPlay() {
+    if (!ed.stim || ed.stim.type !== 'video' || !(ed.dur > 0) || ed.playing) return;
+    if (ed.t >= ed.dur - 0.05) setTime(0);
+    ed.playing = true;
+    $('aoiPlay').textContent = 'Pause';
+    const useVid = !!ed.vid && ed.bg === ed.vid;
+    const t0 = performance.now(), start = ed.t;
+    if (useVid) ed.vid.play().catch(() => stopPlay());
+    const step = () => {
+      if (!ed.playing) return;
+      const t = useVid ? ed.vid.currentTime : start + (performance.now() - t0) / 1000;
+      if (t >= ed.dur || (useVid && ed.vid.ended)) { stopPlay(); setTime(ed.dur, false); return; }
+      setTime(t, false);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  function stopPlay() {
+    if (!ed.playing) return;
+    ed.playing = false;
+    if (ed.vid && !ed.vid.paused) ed.vid.pause();
+    $('aoiPlay').textContent = 'Play';
   }
 
   function updateBgControls() {
@@ -1569,7 +1734,6 @@
     if (!st) return;
     const ov = ed.mode === 'analysis' ? bgOverride.get(st.name) : null;
     $('bgReset').hidden = !ov;
-    $('aoiFrameBox').hidden = st.type !== 'video' || !!ov;
     const note = $('bgNote');
     note.hidden = !ov;
     if (ov) note.textContent = 'Plots for this stimulus are drawn on ' + ov.name + '.' + (ov.warn ? ' ' + ov.warn : '');
@@ -1586,22 +1750,46 @@
       : '';
     bgOverride.set(st.name, file);
     updateBgControls();
-    await loadEditorBackground(0);
+    await loadEditorBackground(ed.t);
   }
 
   function normRect(d) {
     return { x: Math.min(d.x0, d.x1), y: Math.min(d.y0, d.y1), w: Math.abs(d.x1 - d.x0), h: Math.abs(d.y1 - d.y0) };
   }
 
+  const isActive = a => ed.stim.type !== 'video' || inWindow(a, { mt: ed.t }, 'video');
+
   function drawEditor() {
     const st = ed.stim;
     if (!st) return;
     const c = $('aoiCanvas'), ctx = c.getContext('2d'), k = ed.k;
-    if (ed.bg) ctx.drawImage(ed.bg, 0, 0, c.width, c.height);
+    const ready = ed.bg && (ed.bg.readyState === undefined || ed.bg.readyState >= 2);
+    if (ready) ctx.drawImage(ed.bg, 0, 0, c.width, c.height);
     else { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, c.width, c.height); }
     const unit = Math.max(c.width, c.height) / 300;
-    (aois.get(st.name) || []).forEach((a, i) => drawAoi(ctx, a, i, k, unit, a.name));
-    if (ed.drag) {
+    (aois.get(st.name) || []).forEach((a, i) => {
+      const r = ed.drag && ed.drag.idx === i && ed.drag.rect ? ed.drag.rect : rectAt(a, ed.t);
+      ctx.save();
+      if (!isActive(a)) ctx.globalAlpha = 0.3;
+      drawAoi(ctx, r, i, k, unit, a.name);
+      if (i === ed.sel) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = Math.max(1, unit * 0.6);
+        ctx.setLineDash([unit * 3, unit * 2]);
+        ctx.strokeRect(r.x * k, r.y * k, r.w * k, r.h * k);
+        ctx.setLineDash([]);
+        const hs = unit * 4;
+        for (const [x, y] of [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]]) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(x * k - hs / 2, y * k - hs / 2, hs, hs);
+          ctx.strokeStyle = '#000000';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x * k - hs / 2, y * k - hs / 2, hs, hs);
+        }
+      }
+      ctx.restore();
+    });
+    if (ed.drag && ed.drag.mode === 'new') {
       const r = normRect(ed.drag);
       ctx.setLineDash([unit * 3, unit * 2]);
       ctx.lineWidth = Math.max(2, unit);
@@ -1629,10 +1817,169 @@
     return v === '' || !Number.isFinite(n) ? null : n;
   }
 
+  // Sets the rectangle of an area. A moving area gets or updates a keyframe at the current time.
+  function setRect(a, r, t) {
+    r = { x: +r.x.toFixed(1), y: +r.y.toFixed(1), w: +r.w.toFixed(1), h: +r.h.toFixed(1) };
+    if (a.keys && a.keys.length) {
+      const k = keyAt(a, t);
+      if (k) Object.assign(k, r);
+      else { a.keys.push(Object.assign({ t: +t.toFixed(3) }, r)); a.keys.sort((p, q) => p.t - q.t); }
+      syncFirstKey(a);
+    } else Object.assign(a, r);
+  }
+  // x, y, w and h of a moving area mirror its first keyframe
+  function syncFirstKey(a) {
+    const f = a.keys[0];
+    a.x = f.x; a.y = f.y; a.w = f.w; a.h = f.h;
+  }
+
+  function selectAoi(i) {
+    if (ed.sel === i) return;
+    ed.sel = i;
+    ed.rows.forEach((r, j) => r.row.classList.toggle('sel', j === i));
+    drawEditor();
+  }
+
+  // Finds the area under a point, preferring the selected one. Corners resize, the inside moves.
+  function hitTest(p) {
+    const list = aois.get(ed.stim.name) || [];
+    const cr = $('aoiCanvas').getBoundingClientRect();
+    const tol = 8 * ed.stim.W / Math.max(1, cr.width);
+    const order = [];
+    if (ed.sel >= 0 && ed.sel < list.length) order.push(ed.sel);
+    for (let i = list.length - 1; i >= 0; i--) if (i !== ed.sel) order.push(i);
+    for (const i of order) {
+      const a = list[i];
+      if (!isActive(a)) continue;
+      const r = rectAt(a, ed.t);
+      const cs = [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
+      for (let c = 0; c < 4; c++) {
+        if (Math.abs(p.x - cs[c][0]) <= tol && Math.abs(p.y - cs[c][1]) <= tol) return { idx: i, mode: 'resize', corner: c, rect: r };
+      }
+      if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) return { idx: i, mode: 'move', rect: r };
+    }
+    return null;
+  }
+
+  // Bar under an area of a video. Its two handles set when the area is active,
+  // the diamonds mark keyframes, and the line marks the current time.
+  function makeTimeline(a, i, ref) {
+    const tl = document.createElement('div');
+    tl.className = 'tl';
+    const track = document.createElement('div');
+    track.className = 'tl-track';
+    const fill = document.createElement('div');
+    fill.className = 'tl-fill';
+    fill.style.background = AOI_COLOURS[i % AOI_COLOURS.length];
+    tl.append(track, fill);
+    ref.keys = [];
+    for (const q of a.keys || []) {
+      const kb = document.createElement('button');
+      kb.type = 'button';
+      kb.className = 'tl-key';
+      kb.style.left = pctOf(q.t) + '%';
+      kb.title = 'Keyframe at ' + q.t.toFixed(2) + ' s';
+      kb.setAttribute('aria-label', 'Go to keyframe at ' + q.t.toFixed(2) + ' seconds');
+      kb.onpointerdown = e => e.stopPropagation();
+      kb.onclick = () => { stopPlay(); setTime(q.t); };
+      tl.append(kb);
+      ref.keys.push({ btn: kb, t: q.t });
+    }
+    const head = document.createElement('div');
+    head.className = 'tl-head';
+    tl.append(head);
+    const hs = document.createElement('button'), he = document.createElement('button');
+    for (const [h, lab] of [[hs, 'Start'], [he, 'End']]) {
+      h.type = 'button';
+      h.className = 'tl-handle';
+      h.setAttribute('role', 'slider');
+      h.setAttribute('aria-label', lab + ' of area ' + (i + 1));
+      h.setAttribute('aria-valuemin', '0');
+      h.setAttribute('aria-valuemax', ed.dur.toFixed(2));
+      tl.append(h);
+    }
+    ref.fill = fill; ref.head = head; ref.hs = hs; ref.he = he;
+
+    const timeAt = e => {
+      const r = tl.getBoundingClientRect();
+      return Math.max(0, Math.min(ed.dur, (e.clientX - r.left) / Math.max(1, r.width) * ed.dur));
+    };
+    const minGap = Math.min(0.1, ed.dur / 100);
+    const setEdge = (key, t) => {
+      if (key === 'from') {
+        t = Math.min(t, (a.to === null ? ed.dur : a.to) - minGap);
+        a.from = t <= 0.005 ? null : +Math.max(0, t).toFixed(2);
+      } else {
+        t = Math.max(t, (a.from === null ? 0 : a.from) + minGap);
+        a.to = t >= ed.dur - 0.005 ? null : +Math.min(ed.dur, t).toFixed(2);
+      }
+      refreshWindow(ref);
+      // The picture follows the handle, so the edge can be set on the right frame
+      setTime(t);
+    };
+    for (const [h, key] of [[hs, 'from'], [he, 'to']]) {
+      h.onpointerdown = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        stopPlay();
+        selectAoi(i);
+        h.focus();
+        h.setPointerCapture(e.pointerId);
+        h.onpointermove = ev => setEdge(key, timeAt(ev));
+        h.onpointerup = h.onpointercancel = () => { h.onpointermove = null; };
+      };
+      h.onkeydown = e => {
+        const step = e.shiftKey ? 1 : 0.1;
+        const cur = key === 'from' ? (a.from === null ? 0 : a.from) : (a.to === null ? ed.dur : a.to);
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); setEdge(key, cur - step); }
+        else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); setEdge(key, cur + step); }
+        else if (e.key === 'Home') { e.preventDefault(); setEdge(key, 0); }
+        else if (e.key === 'End') { e.preventDefault(); setEdge(key, ed.dur); }
+      };
+    }
+    // Pressing or dragging on the bar itself moves through the video
+    tl.onpointerdown = e => {
+      stopPlay();
+      selectAoi(i);
+      tl.setPointerCapture(e.pointerId);
+      setTime(timeAt(e));
+      tl.onpointermove = ev => setTime(timeAt(ev));
+      tl.onpointerup = tl.onpointercancel = () => { tl.onpointermove = null; };
+    };
+    return tl;
+  }
+
+  function refreshWindow(ref) {
+    const a = ref.a;
+    const f = a.from === null ? 0 : a.from, t = a.to === null ? ed.dur : a.to;
+    if (ref.from) ref.from.value = a.from === null ? '' : a.from;
+    if (ref.to) ref.to.value = a.to === null ? '' : a.to;
+    if (!ref.fill) return;
+    ref.fill.style.left = pctOf(f) + '%';
+    ref.fill.style.width = Math.max(0, pctOf(t) - pctOf(f)) + '%';
+    ref.hs.style.left = pctOf(f) + '%';
+    ref.he.style.left = pctOf(t) + '%';
+    ref.hs.setAttribute('aria-valuenow', f.toFixed(2));
+    ref.hs.setAttribute('aria-valuetext', f.toFixed(2) + ' seconds');
+    ref.he.setAttribute('aria-valuenow', t.toFixed(2));
+    ref.he.setAttribute('aria-valuetext', t.toFixed(2) + ' seconds');
+  }
+
+  // Updates the parts of the list that depend on the current time
+  function updateTimelines() {
+    for (const r of ed.rows) {
+      if (r.head) r.head.style.left = pctOf(ed.t) + '%';
+      if (r.keys) for (const kb of r.keys) kb.btn.classList.toggle('on', Math.abs(kb.t - ed.t) <= KEY_TOL);
+      if (r.removeKey) r.removeKey.disabled = !(r.a.keys && r.a.keys.length > 1 && keyAt(r.a, ed.t));
+    }
+  }
+
   function renderAoiList() {
     const box = $('aoiList');
     box.textContent = '';
+    ed.rows = [];
     const st = ed.stim;
+    $('aoiVideoHelp').hidden = !st || st.type !== 'video';
     if (!st) return;
     const list = aois.get(st.name) || [];
     if (!list.length) {
@@ -1646,7 +1993,10 @@
     const acc = parseFloat($(ed.mode === 'setup' ? 'limit' : 'anAcc').value);
     list.forEach((a, i) => {
       const row = document.createElement('div');
-      row.className = 'aoi-row';
+      row.className = 'aoi-row' + (i === ed.sel ? ' sel' : '');
+      row.addEventListener('focusin', () => selectAoi(i));
+      row.addEventListener('pointerdown', () => selectAoi(i));
+      const ref = { row, a };
       const sw = document.createElement('span');
       sw.className = 'swatch';
       sw.style.background = AOI_COLOURS[i % AOI_COLOURS.length];
@@ -1656,7 +2006,50 @@
       name.setAttribute('aria-label', 'Name of area ' + (i + 1));
       name.oninput = () => { a.name = name.value.trim() || ('AOI ' + (i + 1)); drawEditor(); };
       row.append(sw, name);
+      let timeLine = null;
       if (st.type === 'video') {
+        const mvLab = document.createElement('label');
+        const mv = document.createElement('input');
+        mv.type = 'checkbox';
+        mv.checked = !!(a.keys && a.keys.length);
+        mv.onchange = () => {
+          stopPlay();
+          if (mv.checked) {
+            a.keys = [{ t: +ed.t.toFixed(3), x: a.x, y: a.y, w: a.w, h: a.h }];
+            $('aoiStatus').textContent = 'Keyframe set at ' + ed.t.toFixed(2) + ' s. Go to another moment and drag ' + a.name + ' to where the object is then.';
+          } else {
+            const r = rectAt(a, ed.t);
+            a.keys = null;
+            Object.assign(a, { x: +r.x.toFixed(1), y: +r.y.toFixed(1), w: +r.w.toFixed(1), h: +r.h.toFixed(1) });
+            $('aoiStatus').textContent = a.name + ' is fixed again, at its position at ' + ed.t.toFixed(2) + ' s.';
+          }
+          ed.sel = i;
+          renderAoiList();
+          drawEditor();
+        };
+        mvLab.append(mv, 'Moves with the video');
+        row.append(mvLab);
+        if (a.keys && a.keys.length) {
+          const info = document.createElement('span');
+          info.className = 'muted';
+          info.textContent = a.keys.length === 1 ? '1 keyframe' : a.keys.length + ' keyframes';
+          const rk = document.createElement('button');
+          rk.type = 'button';
+          rk.className = 'secondary small';
+          rk.textContent = 'Remove keyframe here';
+          rk.onclick = () => {
+            const k = keyAt(a, ed.t);
+            if (!k || a.keys.length < 2) return;
+            a.keys.splice(a.keys.indexOf(k), 1);
+            syncFirstKey(a);
+            renderAoiList();
+            drawEditor();
+          };
+          ref.removeKey = rk;
+          row.append(info, rk);
+        }
+        timeLine = document.createElement('div');
+        timeLine.className = 'aoi-time';
         const win = document.createElement('span');
         win.className = 'inline';
         const from = document.createElement('input'), to = document.createElement('input');
@@ -1665,15 +2058,18 @@
           inp.value = a[key] === null ? '' : a[key];
           inp.placeholder = key === 'from' ? 'start' : 'end';
           inp.setAttribute('aria-label', lab + ' of area ' + (i + 1) + ' in seconds');
-          inp.onchange = () => { a[key] = numOrNull(inp.value); };
+          inp.onchange = () => { a[key] = numOrNull(inp.value); refreshWindow(ref); drawEditor(); };
         }
+        ref.from = from; ref.to = to;
         win.append('Active from', from, 'to', to, 's');
-        row.append(win);
+        timeLine.append(win);
+        if (ed.dur > 0) timeLine.append(makeTimeline(a, i, ref));
       }
+      const r = rectAt(a, ed.t);
       const size = document.createElement('span');
       size.className = 'muted';
       if (Number.isFinite(ppd)) {
-        const wd = a.w / ppd, hd = a.h / ppd;
+        const wd = r.w / ppd, hd = r.h / ppd;
         size.textContent = (ed.mode === 'setup' ? 'about ' : '') + wd.toFixed(1) + ' by ' + hd.toFixed(1) + ' degrees';
         row.append(size);
         if (Number.isFinite(acc) && Math.min(wd, hd) < 2 * acc) {
@@ -1685,31 +2081,45 @@
           row.append(w);
         }
       } else {
-        size.textContent = Math.round(a.w) + ' by ' + Math.round(a.h) + ' px';
+        size.textContent = Math.round(r.w) + ' by ' + Math.round(r.h) + ' px';
         row.append(size);
       }
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'secondary small';
       del.textContent = 'Delete';
-      del.onclick = () => { list.splice(i, 1); renderAoiList(); drawEditor(); };
+      del.onclick = () => {
+        list.splice(i, 1);
+        if (ed.sel === i) ed.sel = -1; else if (ed.sel > i) ed.sel--;
+        renderAoiList();
+        drawEditor();
+      };
       row.append(del);
+      if (timeLine) row.append(timeLine);
       box.append(row);
+      ed.rows.push(ref);
+      refreshWindow(ref);
     });
+    updateTimelines();
   }
 
   // AOI table. One row per area, coordinates in pixels of the original image, origin top left.
-  // sizes maps a stimulus file name to its width and height in pixels, where known.
+  // A moving area has one row per keyframe. sizes maps a stimulus file name to its width and height in pixels, where known.
   function aoiTableRows(sizes) {
     const out = [];
     for (const [name, list] of aois) {
       const st = sizes.get(name);
       for (const a of list) {
-        out.push({
-          stimulus: name, aoi: a.name, x: a.x, y: a.y, width: a.w, height: a.h,
-          stim_w: st ? st.W : '', stim_h: st ? st.H : '',
-          from_s: a.from === null ? '' : a.from, to_s: a.to === null ? '' : a.to
-        });
+        const ks = a.keys && a.keys.length ? a.keys : [null];
+        for (const k of ks) {
+          const r = k || a;
+          out.push({
+            stimulus: name, aoi: a.name, x: r.x, y: r.y, width: r.w, height: r.h,
+            stim_w: st ? st.W : '', stim_h: st ? st.H : '',
+            from_s: a.from === null ? '' : a.from, to_s: a.to === null ? '' : a.to,
+            keyframe_s: k ? k.t : ''
+          });
+        }
       }
     }
     return out;
@@ -1748,17 +2158,33 @@
           msgs.push('The table was made for ' + name + ' and was applied to ' + target + '.');
         }
         const st = ed.stimuli.get(target);
-        const list = rs.map((r, i) => {
+        // Rows with keyframe_s and the same name form one moving area. Files without the column hold fixed areas.
+        const list = [], moving = new Map();
+        rs.forEach((r, i) => {
           const sw = numOrNull(r.stim_w), sh = numOrNull(r.stim_h);
           const sx = st && sw ? st.W / sw : 1, sy = st && sh ? st.H / sh : 1;
-          return {
-            name: String(r.aoi || ('AOI ' + (i + 1))),
+          const rect = {
             x: numOrNull(r.x) * sx, y: numOrNull(r.y) * sy,
-            w: numOrNull(r.width) * sx, h: numOrNull(r.height) * sy,
-            from: numOrNull(r.from_s), to: numOrNull(r.to_s)
+            w: numOrNull(r.width) * sx, h: numOrNull(r.height) * sy
           };
-        }).filter(a => [a.x, a.y, a.w, a.h].every(v => Number.isFinite(v)) && a.w > 0 && a.h > 0);
+          if (![rect.x, rect.y, rect.w, rect.h].every(v => Number.isFinite(v)) || rect.w <= 0 || rect.h <= 0) return;
+          const name = String(r.aoi || ('AOI ' + (i + 1)));
+          const kt = numOrNull(r.keyframe_s);
+          if (kt === null) {
+            list.push(Object.assign({ name, from: numOrNull(r.from_s), to: numOrNull(r.to_s), keys: null }, rect));
+            return;
+          }
+          let a = moving.get(name);
+          if (!a) {
+            a = Object.assign({ name, from: numOrNull(r.from_s), to: numOrNull(r.to_s), keys: [] }, rect);
+            moving.set(name, a);
+            list.push(a);
+          }
+          a.keys.push(Object.assign({ t: kt }, rect));
+        });
+        for (const a of moving.values()) { a.keys.sort((p, q) => p.t - q.t); syncFirstKey(a); }
         aois.set(target, list);
+        ed.sel = -1;
         n += list.length;
         if (!st) msgs.push('The areas for ' + name + ' are kept and will apply when that file is selected.');
       }
@@ -1864,7 +2290,8 @@
   for (const id of ['anCsv', 'anMedia', 'anSession']) $(id).onchange = loadFromInputs;
   $('aoiToggle').onclick = () => setPanel($('aoiPanel').hidden);
   $('aoiStim').onchange = () => selectStimulus($('aoiStim').value);
-  $('aoiShowFrame').onclick = () => { if (ed.stim) loadEditorBackground(parseFloat($('aoiFrame').value)); };
+  $('aoiPlay').onclick = () => (ed.playing ? stopPlay() : startPlay());
+  $('aoiTime').oninput = () => { stopPlay(); setTime(parseFloat($('aoiTime').value)); };
   $('anAcc').oninput = renderAoiList;
   $('aoiSave').onclick = exportAois;
   $('aoiLoad').onclick = () => $('aoiFile').click();
@@ -1877,34 +2304,78 @@
   }
   $('dlAllDone').onclick = () => downloadAll('links');
   $('dlAllAn').onclick = () => downloadAll('anLinks');
-  $('aoiClear').onclick = () => { if (ed.stim) { aois.set(ed.stim.name, []); renderAoiList(); drawEditor(); } };
+  $('aoiClear').onclick = () => { if (ed.stim) { aois.set(ed.stim.name, []); ed.sel = -1; renderAoiList(); drawEditor(); } };
 
+  // Drawing on the editor canvas. A drag on empty space, or any drag with Shift held, draws a new area.
+  // A drag inside an active area moves it and a drag on a corner resizes it. On a moving area either
+  // change sets a keyframe at the current video time.
   const canvas = $('aoiCanvas');
   canvas.addEventListener('pointerdown', e => {
     if (!ed.stim) return;
+    stopPlay();
     canvas.setPointerCapture(e.pointerId);
     const p = stimPoint(e);
-    ed.drag = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+    const hit = e.shiftKey ? null : hitTest(p);
+    if (hit) {
+      selectAoi(hit.idx);
+      const o = { x: hit.rect.x, y: hit.rect.y, w: hit.rect.w, h: hit.rect.h };
+      ed.drag = { mode: hit.mode, idx: hit.idx, corner: hit.corner, start: p, orig: o, rect: o, changed: false };
+    } else {
+      ed.drag = { mode: 'new', x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+    }
     drawEditor();
   });
   canvas.addEventListener('pointermove', e => {
-    if (!ed.drag) return;
+    if (!ed.stim) return;
     const p = stimPoint(e);
-    ed.drag.x1 = p.x; ed.drag.y1 = p.y;
+    const d = ed.drag;
+    if (!d) {
+      const h = e.shiftKey ? null : hitTest(p);
+      canvas.style.cursor = !h ? 'crosshair' : h.mode === 'move' ? 'move'
+        : (h.corner === 0 || h.corner === 3 ? 'nwse-resize' : 'nesw-resize');
+      return;
+    }
+    if (d.mode === 'new') { d.x1 = p.x; d.y1 = p.y; }
+    else if (d.mode === 'move') {
+      const o = d.orig, W = ed.stim.W, H = ed.stim.H;
+      d.rect = {
+        x: Math.max(0, Math.min(W - o.w, o.x + p.x - d.start.x)),
+        y: Math.max(0, Math.min(H - o.h, o.y + p.y - d.start.y)), w: o.w, h: o.h
+      };
+    } else {
+      const o = d.orig;
+      const cs = [[o.x, o.y], [o.x + o.w, o.y], [o.x, o.y + o.h], [o.x + o.w, o.y + o.h]];
+      const anchor = cs[3 - d.corner];
+      d.rect = normRect({ x0: anchor[0], y0: anchor[1], x1: p.x, y1: p.y });
+    }
+    if (d.rect) d.changed = Math.abs(d.rect.x - d.orig.x) + Math.abs(d.rect.y - d.orig.y) +
+                            Math.abs(d.rect.w - d.orig.w) + Math.abs(d.rect.h - d.orig.h) > 0.5;
     drawEditor();
   });
   canvas.addEventListener('pointerup', () => {
-    if (!ed.drag) return;
-    const r = normRect(ed.drag);
+    const d = ed.drag;
+    if (!d) return;
     ed.drag = null;
     const minSide = Math.max(4, ed.stim.W / 200);
-    if (r.w >= minSide && r.h >= minSide) {
-      const list = aois.get(ed.stim.name);
-      list.push({ name: 'AOI ' + (list.length + 1), x: +r.x.toFixed(1), y: +r.y.toFixed(1),
-                  w: +r.w.toFixed(1), h: +r.h.toFixed(1), from: null, to: null });
+    const list = aois.get(ed.stim.name);
+    if (d.mode === 'new') {
+      const r = normRect(d);
+      if (r.w >= minSide && r.h >= minSide) {
+        list.push({ name: 'AOI ' + (list.length + 1), x: +r.x.toFixed(1), y: +r.y.toFixed(1),
+                    w: +r.w.toFixed(1), h: +r.h.toFixed(1), from: null, to: null, keys: null });
+        ed.sel = list.length - 1;
+        renderAoiList();
+        const names = $('aoiList').querySelectorAll('input[type=text]');
+        if (names.length) { names[names.length - 1].focus(); names[names.length - 1].select(); }
+      }
+    } else if (d.changed && d.rect.w >= minSide && d.rect.h >= minSide) {
+      const a = list[d.idx];
+      const hadKey = !!keyAt(a, ed.t);
+      setRect(a, d.rect, ed.t);
+      if (a.keys && a.keys.length) {
+        $('aoiStatus').textContent = (hadKey ? 'Keyframe of ' : 'New keyframe of ') + a.name + ' at ' + ed.t.toFixed(2) + ' s.';
+      }
       renderAoiList();
-      const names = $('aoiList').querySelectorAll('input[type=text]');
-      if (names.length) { names[names.length - 1].focus(); names[names.length - 1].select(); }
     }
     drawEditor();
   });
